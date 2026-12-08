@@ -22,6 +22,7 @@ This tool converts PCAP and PCAPNG captures into HAR JSON. It supports HTTP/1.x,
   - TCP stream reassembly for accurate conversation tracking
   - Bounded QUIC CRYPTO/STREAM reassembly, CID migration, Retry, and key updates
   - TLS traffic decryption using NSS keylog sidecars or pcapng DSB records
+  - Post-quantum TLS group parsing, including ML-KEM hybrid key shares and obsolete Kyber draft IDs
   - Automatic request-response pairing
   - Multiple concurrent requests handling
   - Gzip/deflate content decompression
@@ -202,8 +203,10 @@ The project is organized into several modules:
 ### HTTPS/TLS
 - TLS 1.2 decryption
 - TLS 1.3 decryption
+- PQC-aware supported-group and key-share parsing for TLS over TCP and QUIC
+- Fragmented large ClientHello/ServerHello messages, including X25519MLKEM768
 - Keylog file support
-- Multiple cipher suites
+- AES-GCM and ChaCha20-Poly1305 cipher suites
 
 ### QUIC/HTTP/3
 - QUIC v1 and v2 Initial, Handshake, 0-RTT, and 1-RTT packets

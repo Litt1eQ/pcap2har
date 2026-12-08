@@ -81,6 +81,46 @@ fn client_hello_record(random: &[u8; 32]) -> Vec<u8> {
     tls_record(22, &hello)
 }
 
+fn fragmented_pqc_client_hello(random: &[u8; 32]) -> Vec<u8> {
+    const X25519_MLKEM768: u16 = 0x11ec;
+
+    let mut supported_groups = 4u16.to_be_bytes().to_vec();
+    supported_groups.extend_from_slice(&0x001du16.to_be_bytes());
+    supported_groups.extend_from_slice(&X25519_MLKEM768.to_be_bytes());
+    let mut supported_extension = 10u16.to_be_bytes().to_vec();
+    supported_extension
+        .extend_from_slice(&u16::try_from(supported_groups.len()).unwrap().to_be_bytes());
+    supported_extension.extend_from_slice(&supported_groups);
+
+    let mut share_entry = X25519_MLKEM768.to_be_bytes().to_vec();
+    share_entry.extend_from_slice(&1216u16.to_be_bytes());
+    share_entry.extend_from_slice(&vec![0xa5; 1216]);
+    let mut shares = u16::try_from(share_entry.len())
+        .unwrap()
+        .to_be_bytes()
+        .to_vec();
+    shares.extend_from_slice(&share_entry);
+    let mut key_share_extension = 51u16.to_be_bytes().to_vec();
+    key_share_extension.extend_from_slice(&u16::try_from(shares.len()).unwrap().to_be_bytes());
+    key_share_extension.extend_from_slice(&shares);
+
+    let extensions = [supported_extension, key_share_extension].concat();
+    let mut body = vec![0x03, 0x03];
+    body.extend_from_slice(random);
+    body.extend_from_slice(&[0, 0, 2, 0x13, 0x01, 1, 0]);
+    body.extend_from_slice(&u16::try_from(extensions.len()).unwrap().to_be_bytes());
+    body.extend_from_slice(&extensions);
+    let length = u32::try_from(body.len()).unwrap().to_be_bytes();
+    let mut handshake = vec![1, length[1], length[2], length[3]];
+    handshake.extend_from_slice(&body);
+
+    [
+        tls_record(22, &handshake[..20]),
+        tls_record(22, &handshake[20..]),
+    ]
+    .concat()
+}
+
 fn tls13_application_record(secret: &[u8; 32], plaintext: &[u8]) -> Vec<u8> {
     let (key, iv) = pcap2har::tls::derive_key_iv(secret, 16);
     let mut inner = plaintext.to_vec();
@@ -223,6 +263,70 @@ fn tls_http1_on_non_default_port_preserves_direction_and_har() {
     assert_eq!(entry.request.http_version, "HTTP/1.1");
     assert_eq!(entry.response.status, 200);
     assert_eq!(entry.response.content.text.as_deref(), Some("OK"));
+}
+
+#[test]
+fn fragmented_pqc_client_hello_is_reassembled_before_tls_decryption() {
+    let random = [0x9a; 32];
+    let client_secret = [0xbc; 32];
+    let server_secret = [0xde; 32];
+    let mut client_tls = fragmented_pqc_client_hello(&random);
+    client_tls.extend_from_slice(&tls13_application_record(
+        &client_secret,
+        b"GET /pqc HTTP/1.1\r\nHost: pqc.example.test:8443\r\n\r\n",
+    ));
+    let server_tls = tls13_application_record(
+        &server_secret,
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 3\r\n\r\nPQC",
+    );
+
+    let mut frames = Vec::new();
+    let mut sequence = 1u32;
+    for chunk in client_tls.chunks(500) {
+        frames.push(tcp_frame(
+            [203, 0, 113, 10],
+            [203, 0, 113, 20],
+            50_013,
+            8443,
+            sequence,
+            chunk,
+        ));
+        sequence += u32::try_from(chunk.len()).unwrap();
+    }
+    frames.push(tcp_frame(
+        [203, 0, 113, 20],
+        [203, 0, 113, 10],
+        8443,
+        50_013,
+        1,
+        &server_tls,
+    ));
+
+    let capture = TempCapture::new(legacy_pcap_packets(&frames));
+    let keylog = TempCapture::new(
+        format!(
+            "CLIENT_TRAFFIC_SECRET_0 {} {}\nSERVER_TRAFFIC_SECRET_0 {} {}\n",
+            hex::encode(random),
+            hex::encode(client_secret),
+            hex::encode(random),
+            hex::encode(server_secret)
+        )
+        .into_bytes(),
+    );
+    let report = convert_capture(
+        capture.path(),
+        ConversionOptions {
+            keylog: Some(keylog.path().to_path_buf()),
+            ..ConversionOptions::default()
+        },
+    )
+    .unwrap();
+
+    assert_eq!(report.har.log.entries.len(), 1);
+    let entry = &report.har.log.entries[0];
+    assert_eq!(entry.request.url, "https://pqc.example.test:8443/pqc");
+    assert_eq!(entry.response.status, 200);
+    assert_eq!(entry.response.content.text.as_deref(), Some("PQC"));
 }
 
 #[test]

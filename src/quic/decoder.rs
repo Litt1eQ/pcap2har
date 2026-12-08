@@ -941,6 +941,17 @@ fn merge_metadata(target: &mut TlsHandshakeMetadata, source: &TlsHandshakeMetada
     if source.selected_alpn.is_some() {
         target.selected_alpn.clone_from(&source.selected_alpn);
     }
+    if !source.supported_groups.is_empty() {
+        target.supported_groups.clone_from(&source.supported_groups);
+    }
+    if !source.client_key_share_groups.is_empty() {
+        target
+            .client_key_share_groups
+            .clone_from(&source.client_key_share_groups);
+    }
+    if source.server_key_share_group.is_some() {
+        target.server_key_share_group = source.server_key_share_group;
+    }
 }
 
 #[cfg(test)]

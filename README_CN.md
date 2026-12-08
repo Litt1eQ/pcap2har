@@ -22,6 +22,7 @@
   - TCP 流重组，精确跟踪会话
   - 有界 QUIC CRYPTO/STREAM 重组、CID 迁移、Retry 和密钥更新
   - 使用 NSS keylog sidecar 或 pcapng DSB 解密 TLS/QUIC
+  - 解析后量子 TLS 组，包括 ML-KEM 混合密钥共享和已废弃的 Kyber draft 编号
   - 自动配对请求和响应
   - 处理多个并发请求
   - Gzip/deflate 内容解压缩
@@ -202,8 +203,10 @@ pcap2har capture.pcapng --keylog sslkeys.log -o output.har
 ### HTTPS/TLS
 - TLS 1.2 解密
 - TLS 1.3 解密
+- 感知 PQC 的 TLS over TCP/QUIC supported_groups 和 key_share 解析
+- 支持分片的大型 ClientHello/ServerHello，包括 X25519MLKEM768
 - Keylog 文件支持
-- 多种密码套件
+- AES-GCM 和 ChaCha20-Poly1305 密码套件
 
 ### QUIC/HTTP/3
 - QUIC v1/v2 Initial、Handshake、0-RTT 和 1-RTT

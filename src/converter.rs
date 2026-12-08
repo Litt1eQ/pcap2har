@@ -14,8 +14,9 @@ use crate::http::{
 use crate::http2::{is_http2, parse_http2_frames, parse_http2_stream, Http2Request, Http2Response};
 use crate::tcp::{StreamKey, TcpStream};
 use crate::tls::{
-    decrypt_tls12_record, decrypt_tls13_record_full, derive_tls12_keys, extract_cipher_suite,
-    extract_client_random, extract_server_random, parse_tls_records, CipherSuiteInfo, TlsSecrets,
+    decrypt_tls12_record, decrypt_tls13_record_full, decrypt_tls13_record_full_with_suite,
+    derive_tls12_keys, extract_cipher_suite, extract_client_random, extract_server_random,
+    parse_tls_handshake_metadata, parse_tls_records, CipherSuiteInfo, TlsSecrets,
 };
 use chrono::{DateTime, Utc};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -186,14 +187,28 @@ impl Converter {
 
             if is_tls_data(&data) {
                 let records = parse_tls_records(&data);
-                for record in &records {
-                    if record.content_type == 22 {
+                let metadata = parse_tls_handshake_metadata(&records);
+                if let Some(random) = metadata.client_random {
+                    client_randoms.insert(key.clone(), hex::encode(random));
+                }
+                if let Some(random) = metadata.server_random {
+                    server_randoms.insert(key.clone(), hex::encode(random));
+                }
+                if let Some(suite) = metadata.cipher_suite {
+                    cipher_suites.insert(key.clone(), suite);
+                }
+                for record in records.iter().filter(|record| record.content_type == 22) {
+                    if !client_randoms.contains_key(key) {
                         if let Some(random) = extract_client_random(&record.payload) {
                             client_randoms.insert(key.clone(), random);
                         }
+                    }
+                    if !server_randoms.contains_key(key) {
                         if let Some(random) = extract_server_random(&record.payload) {
                             server_randoms.insert(key.clone(), random);
                         }
+                    }
+                    if !cipher_suites.contains_key(key) {
                         if let Some(suite) = extract_cipher_suite(&record.payload) {
                             cipher_suites.insert(key.clone(), suite);
                         }
@@ -225,7 +240,15 @@ impl Converter {
                 };
 
                 if let Some(secret) = secret {
-                    if let Some(decrypted) = self.decrypt_tls13_stream(data, secret) {
+                    let suite = if is_client {
+                        cipher_suites.get(&reverse).copied()
+                    } else {
+                        cipher_suites.get(key).copied()
+                    };
+                    let cipher_info = suite.and_then(CipherSuiteInfo::from_id);
+                    if let Some(decrypted) =
+                        self.decrypt_tls13_stream(data, secret, cipher_info.as_ref())
+                    {
                         decrypted_streams.insert(key.clone(), (decrypted, timestamps.clone()));
                     }
                 }
@@ -401,7 +424,12 @@ impl Converter {
         self.process_streams(non_tls_streams);
     }
 
-    fn decrypt_tls13_stream(&self, data: &[u8], secret: &[u8]) -> Option<Vec<u8>> {
+    fn decrypt_tls13_stream(
+        &self,
+        data: &[u8],
+        secret: &[u8],
+        cipher_info: Option<&CipherSuiteInfo>,
+    ) -> Option<Vec<u8>> {
         let records = parse_tls_records(data);
         let app_records: Vec<_> = records.iter().filter(|r| r.content_type == 23).collect();
 
@@ -415,9 +443,18 @@ impl Converter {
             let mut success = true;
 
             for (i, record) in app_records.iter().skip(skip).enumerate() {
-                if let Some(result) =
+                let result = if let Some(cipher_info) = cipher_info {
+                    decrypt_tls13_record_full_with_suite(
+                        &record.payload,
+                        secret,
+                        i as u64,
+                        record.length,
+                        cipher_info,
+                    )
+                } else {
                     decrypt_tls13_record_full(&record.payload, secret, i as u64, record.length)
-                {
+                };
+                if let Some(result) = result {
                     if result.content_type == 23 {
                         decrypted.extend_from_slice(&result.data);
                     }

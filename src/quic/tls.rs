@@ -4,6 +4,8 @@ const CLIENT_HELLO: u8 = 1;
 const SERVER_HELLO: u8 = 2;
 const ENCRYPTED_EXTENSIONS: u8 = 8;
 const ALPN_EXTENSION: u16 = 0x0010;
+const SUPPORTED_GROUPS_EXTENSION: u16 = 0x000a;
+const KEY_SHARE_EXTENSION: u16 = 0x0033;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TlsHandshakeMetadata {
@@ -11,6 +13,30 @@ pub struct TlsHandshakeMetadata {
     pub cipher_suite: Option<QuicCipherSuite>,
     pub offered_alpns: Vec<Vec<u8>>,
     pub selected_alpn: Option<Vec<u8>>,
+    pub supported_groups: Vec<u16>,
+    pub client_key_share_groups: Vec<u16>,
+    pub server_key_share_group: Option<u16>,
+}
+
+impl TlsHandshakeMetadata {
+    pub fn offered_pqc_groups(&self) -> impl Iterator<Item = crate::tls::PqcGroup> + '_ {
+        self.supported_groups
+            .iter()
+            .copied()
+            .filter_map(crate::tls::PqcGroup::from_id)
+    }
+
+    pub fn client_pqc_key_shares(&self) -> impl Iterator<Item = crate::tls::PqcGroup> + '_ {
+        self.client_key_share_groups
+            .iter()
+            .copied()
+            .filter_map(crate::tls::PqcGroup::from_id)
+    }
+
+    pub fn negotiated_pqc_group(&self) -> Option<crate::tls::PqcGroup> {
+        self.server_key_share_group
+            .and_then(crate::tls::PqcGroup::from_id)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -109,6 +135,9 @@ fn parse_client_hello(
     }
     let extensions = cursor.u16_vector()?;
     metadata.offered_alpns = parse_alpn_extension(extensions)?.unwrap_or_default();
+    metadata.supported_groups = parse_supported_groups_extension(extensions)?.unwrap_or_default();
+    metadata.client_key_share_groups =
+        parse_client_key_share_extension(extensions)?.unwrap_or_default();
     Ok(())
 }
 
@@ -129,7 +158,8 @@ fn parse_server_hello(
     });
     cursor.take(1)?;
     if cursor.remaining() > 0 {
-        let _ = cursor.u16_vector()?;
+        let extensions = cursor.u16_vector()?;
+        metadata.server_key_share_group = parse_server_key_share_extension(extensions)?;
     }
     Ok(())
 }
@@ -150,23 +180,73 @@ fn parse_encrypted_extensions(
 }
 
 fn parse_alpn_extension(extensions: &[u8]) -> Result<Option<Vec<Vec<u8>>>, TlsMetadataError> {
+    let Some(data) = find_extension(extensions, ALPN_EXTENSION)? else {
+        return Ok(None);
+    };
+    let mut alpn = Cursor::new(data).u16_vector_cursor()?;
+    let mut protocols = Vec::new();
+    while alpn.remaining() > 0 {
+        let protocol = alpn.u8_vector()?;
+        if protocol.is_empty() {
+            return Err(TlsMetadataError::Malformed);
+        }
+        protocols.push(protocol.to_vec());
+    }
+    Ok(Some(protocols))
+}
+
+fn parse_supported_groups_extension(
+    extensions: &[u8],
+) -> Result<Option<Vec<u16>>, TlsMetadataError> {
+    let Some(data) = find_extension(extensions, SUPPORTED_GROUPS_EXTENSION)? else {
+        return Ok(None);
+    };
+    let mut groups = Cursor::new(data).u16_vector_cursor()?;
+    let mut output = Vec::new();
+    while groups.remaining() > 0 {
+        output.push(groups.u16()?);
+    }
+    Ok(Some(output))
+}
+
+fn parse_client_key_share_extension(
+    extensions: &[u8],
+) -> Result<Option<Vec<u16>>, TlsMetadataError> {
+    let Some(data) = find_extension(extensions, KEY_SHARE_EXTENSION)? else {
+        return Ok(None);
+    };
+    let mut shares = Cursor::new(data).u16_vector_cursor()?;
+    let mut output = Vec::new();
+    while shares.remaining() > 0 {
+        output.push(shares.u16()?);
+        shares.skip_u16_vector()?;
+    }
+    Ok(Some(output))
+}
+
+fn parse_server_key_share_extension(extensions: &[u8]) -> Result<Option<u16>, TlsMetadataError> {
+    let Some(data) = find_extension(extensions, KEY_SHARE_EXTENSION)? else {
+        return Ok(None);
+    };
+    let mut share = Cursor::new(data);
+    let group = share.u16()?;
+    if share.remaining() > 0 {
+        share.skip_u16_vector()?;
+    }
+    if share.remaining() != 0 {
+        return Err(TlsMetadataError::Malformed);
+    }
+    Ok(Some(group))
+}
+
+fn find_extension(extensions: &[u8], wanted: u16) -> Result<Option<&[u8]>, TlsMetadataError> {
     let mut cursor = Cursor::new(extensions);
     while cursor.remaining() > 0 {
         let extension_type = cursor.u16()?;
         let data = cursor.u16_vector()?;
-        if extension_type != ALPN_EXTENSION {
-            continue;
+        if extension_type == wanted {
+            return Ok(Some(data));
         }
-        let mut alpn = Cursor::new(data).u16_vector_cursor()?;
-        let mut protocols = Vec::new();
-        while alpn.remaining() > 0 {
-            let protocol = alpn.u8_vector()?;
-            if protocol.is_empty() {
-                return Err(TlsMetadataError::Malformed);
-            }
-            protocols.push(protocol.to_vec());
-        }
-        return Ok(Some(protocols));
     }
     Ok(None)
 }
@@ -232,10 +312,18 @@ impl<'a> Cursor<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tls::{PqcGroup, TLS_GROUP_X25519_MLKEM768};
 
     fn handshake(kind: u8, body: &[u8]) -> Vec<u8> {
         let mut output = vec![kind, 0, 0, u8::try_from(body.len()).unwrap()];
         output.extend_from_slice(body);
+        output
+    }
+
+    fn extension(kind: u16, data: &[u8]) -> Vec<u8> {
+        let mut output = kind.to_be_bytes().to_vec();
+        output.extend_from_slice(&u16::try_from(data.len()).unwrap().to_be_bytes());
+        output.extend_from_slice(data);
         output
     }
 
@@ -280,6 +368,64 @@ mod tests {
         assert_eq!(
             parser.ingest(&handshake(SERVER_HELLO, &server)),
             Err(TlsMetadataError::UnsupportedCipher(0xdead))
+        );
+    }
+
+    #[test]
+    fn parses_mlkem_groups_for_quic() {
+        let mut supported = 4u16.to_be_bytes().to_vec();
+        supported.extend_from_slice(&0x001du16.to_be_bytes());
+        supported.extend_from_slice(&TLS_GROUP_X25519_MLKEM768.to_be_bytes());
+        let mut share_entry = TLS_GROUP_X25519_MLKEM768.to_be_bytes().to_vec();
+        share_entry.extend_from_slice(&4u16.to_be_bytes());
+        share_entry.extend_from_slice(&[1, 2, 3, 4]);
+        let mut shares = u16::try_from(share_entry.len())
+            .unwrap()
+            .to_be_bytes()
+            .to_vec();
+        shares.extend_from_slice(&share_entry);
+        let mut client_extensions = extension(SUPPORTED_GROUPS_EXTENSION, &supported);
+        client_extensions.extend_from_slice(&extension(KEY_SHARE_EXTENSION, &shares));
+
+        let mut client = vec![0x03, 0x03];
+        client.extend_from_slice(&[0x11; 32]);
+        client.extend_from_slice(&[0, 0, 2, 0x13, 0x01, 1, 0]);
+        client.extend_from_slice(
+            &u16::try_from(client_extensions.len())
+                .unwrap()
+                .to_be_bytes(),
+        );
+        client.extend_from_slice(&client_extensions);
+
+        let mut server_share = TLS_GROUP_X25519_MLKEM768.to_be_bytes().to_vec();
+        server_share.extend_from_slice(&4u16.to_be_bytes());
+        server_share.extend_from_slice(&[5, 6, 7, 8]);
+        let server_extensions = extension(KEY_SHARE_EXTENSION, &server_share);
+        let mut server = vec![0x03, 0x03];
+        server.extend_from_slice(&[0x22; 32]);
+        server.extend_from_slice(&[0, 0x13, 0x01, 0]);
+        server.extend_from_slice(
+            &u16::try_from(server_extensions.len())
+                .unwrap()
+                .to_be_bytes(),
+        );
+        server.extend_from_slice(&server_extensions);
+
+        let mut parser = TlsHandshakeParser::new(4096);
+        parser.ingest(&handshake(CLIENT_HELLO, &client)).unwrap();
+        parser.ingest(&handshake(SERVER_HELLO, &server)).unwrap();
+        let metadata = parser.metadata();
+        assert_eq!(
+            metadata.offered_pqc_groups().collect::<Vec<_>>(),
+            vec![PqcGroup::X25519MlKem768]
+        );
+        assert_eq!(
+            metadata.client_pqc_key_shares().collect::<Vec<_>>(),
+            vec![PqcGroup::X25519MlKem768]
+        );
+        assert_eq!(
+            metadata.negotiated_pqc_group(),
+            Some(PqcGroup::X25519MlKem768)
         );
     }
 }
