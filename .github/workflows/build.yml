@@ -119,7 +119,7 @@ jobs:
           path: artifacts/*
           if-no-files-found: error
 
-  # Optional: Create a merged artifact containing all platform binaries
+  # Consolidate platform artifacts so the release job has one copy of each asset
   merge-artifacts:
     name: Merge all artifacts
     needs: build
@@ -143,24 +143,29 @@ jobs:
           path: merged-artifacts/*
           if-no-files-found: error
 
-  # Optional: Automatically upload to GitHub Release when a release tag is created
+  # Automatically upload to GitHub Release when a release tag is created
   release:
     name: Upload to Release
-    needs: build
+    needs: merge-artifacts
     if: github.event_name == 'release'
     runs-on: ubuntu-latest
+    concurrency:
+      group: release-${{ github.event.release.tag_name }}
+      cancel-in-progress: false
     permissions:
       contents: write
     steps:
-      - name: Download all artifacts
+      - name: Download merged artifacts
         uses: actions/download-artifact@v4
         with:
+          name: pcap2har-all-platforms
           path: artifacts
           
       - name: Upload release assets
-        uses: softprops/action-gh-release@v1
+        uses: softprops/action-gh-release@v3
         with:
-          files: artifacts/**/*
+          files: artifacts/*
+          fail_on_unmatched_files: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
